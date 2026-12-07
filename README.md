@@ -9,7 +9,7 @@
 
 [![Arama testleri](https://github.com/yigitbaturalp2-svg/herdr-app/actions/workflows/odev-search-tests.yml/badge.svg)](https://github.com/yigitbaturalp2-svg/herdr-app/actions/workflows/odev-search-tests.yml)
 ![Dil](https://img.shields.io/badge/d%C3%BCzeltme-Zig-f7a41d)
-![Testler](https://img.shields.io/badge/yeni%20test-5-2ea043)
+![Testler](https://img.shields.io/badge/yeni_test-5-2ea043)
 ![Patch](https://img.shields.io/badge/patch-.patch%20dosyas%C4%B1-blue)
 
 <img src="docs/odev/once-sonra.gif" width="640" alt="Aynı ekran: önce 1 eşleşme, sonra 3 eşleşme">
