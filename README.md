@@ -125,7 +125,7 @@ fn foldCodepoint(cp: u21) u21 {
 
 - **Düzeltme olmadan** yeni testler kırılıyor (`expected 0, found 13`), yani hatayı gerçekten yakalıyorlar.
 - **Düzeltmeyle** `SlidingWindow` testlerinin hepsi geçiyor. `libghostty-vt`'nin tüm test paketi de geçiyor: **6724/6778 test başarılı, 54 atlandı, 0 başarısız** (macOS, Zig 0.16.0).
-- Testler her push'ta GitHub Actions'ta (Ubuntu ve macOS) yeniden çalışıyor; üstteki rozet son sonucu gösteriyor.
+- Testler her push'ta GitHub Actions'ta (Ubuntu) yeniden çalışıyor; üstteki rozet son sonucu gösteriyor. macOS'ta tüm paket yerelde çalıştırıldı (yukarıdaki 6724/6778 sonucu).
 
 ## 5. Kendin dene
 
