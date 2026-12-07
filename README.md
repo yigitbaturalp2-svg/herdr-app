@@ -1,3 +1,168 @@
+<!-- ÖDEV BÖLÜMÜ: başlangıç -->
+<div align="center">
+
+# 🔍 Terminal aramasında Türkçe ve Kiril harf düzeltmesi
+
+**Açık Kaynak Ödevi · herdr** · Çözülen issue: [herdrdev/herdr#6368](https://github.com/herdrdev/herdr/issues/6368)
+
+**Hüseyin Baturalp Yiğit** · 23291030
+
+[![Arama testleri](https://github.com/yigitbaturalp2-svg/herdr-app/actions/workflows/odev-search-tests.yml/badge.svg)](https://github.com/yigitbaturalp2-svg/herdr-app/actions/workflows/odev-search-tests.yml)
+![Dil](https://img.shields.io/badge/d%C3%BCzeltme-Zig-f7a41d)
+![Testler](https://img.shields.io/badge/yeni%20test-5-2ea043)
+![Patch](https://img.shields.io/badge/patch-.patch%20dosyas%C4%B1-blue)
+
+<img src="docs/odev/once-sonra.gif" width="640" alt="Aynı ekran: önce 1 eşleşme, sonra 3 eşleşme">
+
+</div>
+
+---
+
+## 1. Sorun ne?
+
+herdr'nin terminal içi aramasında (macOS'ta <kbd>Cmd</kbd>+<kbd>F</kbd>, Linux ve Windows'ta <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>) büyük/küçük harf ayrımı yapılmıyor. Ama bu yalnızca İngilizce harflerde geçerli:
+
+| Aranan | Ekranda olanlar | Eski sürüm | Düzeltilmiş sürüm |
+|---|---|:---:|:---:|
+| `hello` | Hello · HELLO · hello | ✅ 3/3 | ✅ 3/3 |
+| `привет` | Привет · ПРИВЕТ · привет | ❌ 1/3 | ✅ 3/3 |
+| `ağaç` | Ağaç · AĞAÇ · ağaç | ❌ 2/3 | ✅ 3/3 |
+
+Rusça çalışan bir kullanıcı bu hatayı [#6368](https://github.com/herdrdev/herdr/issues/6368) ile bildirdi. Türkçede de aynı sorun var: **Ç, Ğ, Ş, Ö, Ü** büyük yazıldığında arama onları bulmuyor. `Ağaç` bulunuyor çünkü ilk harf `A` İngilizce bir harf, `AĞAÇ` ise bulunmuyor.
+
+<p align="center"><img src="docs/odev/once-sonra.png" width="900" alt="Önce/sonra karşılaştırma: gerçek herdr-app ekran görüntüleri"></p>
+
+> Görüntüler bu repodan derlenen gerçek `herdr-app` penceresinden alındı (`herdr-app shot`). Aynı terminal, aynı metin, aynı arama; değişen tek şey düzeltme.
+
+## 2. Kök neden: hata nerede?
+
+Arama herdr'nin Rust kodunda değil. herdr, terminal motoru olarak **Zig** ile yazılmış [Ghostty](https://github.com/ghostty-org/ghostty)'nin `libghostty-vt` kütüphanesini kullanıyor (`vendor/ghostty`) ve aramayı ona yaptırıyor:
+
+```mermaid
+flowchart LR
+    A["Kullanıcı<br/>Cmd+F: привет"] --> B["herdr-app<br/>src/terminal.rs"]
+    B --> C["src/vt.rs<br/>ghostty_search_set()"]
+    C --> D["libghostty-vt (Zig)<br/>SlidingWindow.next()"]
+    D --> E["std.ascii.indexOfIgnoreCase<br/>❌ yalnızca A–Z"]
+    style E fill:#5c1f1f,stroke:#f85149,color:#fff
+```
+
+Hatalı satır ([sliding_window.zig#L196](https://github.com/ghostty-org/ghostty/blob/291fd050b9e9c293c8adb6a140742649b7e42d3a/src/terminal/search/sliding_window.zig#L196)):
+
+```zig
+if (std.ascii.indexOfIgnoreCase(slices[0], self.needle)) |idx| {
+```
+
+`std.ascii.indexOfIgnoreCase` baytları tek tek karşılaştırır ve yalnızca `A–Z` / `a–z` aralığındaki baytları eşit sayar. Türkçe ve Kiril harfler UTF-8'de **birden fazla bayttan** oluşur ve büyük/küçük hâlleri bu aralığın dışında kalır:
+
+| Harf | UTF-8 baytları | Harf | UTF-8 baytları | ASCII karşılaştırması |
+|:---:|---|:---:|---|:---:|
+| `A` | `41` | `a` | `61` | ✅ eşit sayılır |
+| `Ğ` | `C4 9E` | `ğ` | `C4 9F` | ❌ farklı |
+| `П` | `D0 9F` | `п` | `D0 BF` | ❌ farklı |
+
+Bu kod Ghostty'nin ana dalında da hâlâ aynı (`std.ascii.findIgnoreCase`), yani sorun üst projede de çözülmemiş.
+
+## 3. Çözüm
+
+Değişiklik tek bir dosyada: [`src/terminal/search/sliding_window.zig`](https://github.com/yigitbaturalp2-svg/ghostty/commit/4e6f82299141a6d4f0b8640480014115396970d3) (Ghostty fork'u, `odev/unicode-search` dalı).
+
+```mermaid
+flowchart TD
+    N["Aranan metin"] --> Q{"Hepsi ASCII mi?"}
+    Q -- Evet --> F["Eski hızlı yol<br/>std.ascii.indexOfIgnoreCase"]
+    Q -- Hayır --> U["Harf harf karşılaştır"]
+    U --> D["UTF-8 çöz<br/>(geri aramada ters baytlar)"]
+    D --> L{"Bayt uzunlukları eşit mi?"}
+    L -- Hayır --> X["Eşleşme yok"]
+    L -- Evet --> C["Unicode case folding<br/>uucode case_folding_full"]
+    C --> M["Eşit ise eşleşme ✅"]
+    style F fill:#1f3d2a,stroke:#3fb950,color:#fff
+    style M fill:#1f3d2a,stroke:#3fb950,color:#fff
+```
+
+Öne çıkan kararlar:
+
+1. **İngilizce aramalar hiç değişmedi.** Aranan metin tamamen ASCII ise eski, hızlı fonksiyon aynen çalışıyor. Bu yüzden bu düzeltmenin `hello` gibi aramalarda performansa ve davranışa etkisi yok.
+2. **Unicode case folding.** Ghostty'nin zaten kullandığı `uucode` kütüphanesindeki `case_folding_full` tablosu kullanıldı. Yeni bir bağımlılık eklenmedi.
+3. **Eşleşme uzunluğu korunuyor.** İki harf yalnızca UTF-8 uzunlukları aynıysa eşleşiyor. Böylece her eşleşme tam olarak aranan metin kadar bayt tutuyor ve vurgulama, sayfa geçişi ve bellek temizleme mantığına dokunmak gerekmedi.
+4. **Geriye doğru arama.** Ghostty geriye aramada baytları ters çeviriyor (`std.mem.reverse`). Yazılan UTF-8 çözücü ters çevrilmiş baytları da doğru okuyor.
+
+Kodun özü:
+
+```zig
+fn indexOfIgnoreCase(self: *const SlidingWindow, haystack: []const u8) ?usize {
+    const needle = self.needle;
+    if (isAscii(needle)) return std.ascii.indexOfIgnoreCase(haystack, needle);
+    ...
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (matchesIgnoreCase(haystack[i..], needle, reversed)) return i;
+    }
+    return null;
+}
+
+fn foldCodepoint(cp: u21) u21 {
+    if (cp < 0x80) return std.ascii.toLower(@intCast(cp));
+    var buffer: [1]u21 = undefined;
+    const folded = uucode.get(.case_folding_full, cp).with(&buffer, cp);
+    return if (folded.len == 1) folded[0] else cp;
+}
+```
+
+## 4. Kanıt: testler
+
+5 yeni test eklendi:
+
+| Test | Ne kontrol ediyor |
+|---|---|
+| `case insensitive Cyrillic` | `привет` → Привет, ПРИВЕТ, привет (ileri arama) |
+| `case insensitive Cyrillic reversed` | aynısı, geriye arama (ters bayt düzeni) |
+| `case insensitive Turkish` | `ağaç` → AĞAÇ, ağaç, Ağaç |
+| `case insensitive Turkish reversed` | aynısı, geriye arama |
+| `non-ASCII needle does not match other letters` | `ğ` araması `g` / `G` bulmuyor (yanlış eşleşme yok) |
+
+<p align="center"><img src="docs/odev/testler.png" width="820" alt="Gerçek test çıktısı: düzeltme olmadan 4 test kırılıyor, düzeltmeyle hepsi geçiyor"></p>
+
+- **Düzeltme olmadan** yeni testler kırılıyor (`expected 0, found 13`), yani hatayı gerçekten yakalıyorlar.
+- **Düzeltmeyle** `SlidingWindow` testlerinin hepsi geçiyor. `libghostty-vt`'nin tüm test paketi de geçiyor: **6724/6778 test başarılı, 54 atlandı, 0 başarısız** (macOS, Zig 0.16.0).
+- Testler her push'ta GitHub Actions'ta (Ubuntu ve macOS) yeniden çalışıyor; üstteki rozet son sonucu gösteriyor.
+
+## 5. Kendin dene
+
+```sh
+git clone --recurse-submodules https://github.com/yigitbaturalp2-svg/herdr-app.git
+cd herdr-app/vendor/ghostty
+zig build test-lib-vt -Dtest-filter=SlidingWindow --summary all   # Zig 0.16.0
+```
+
+Uygulamada görmek için `just build` ile derleyip bir terminalde şunu çalıştır, sonra <kbd>Cmd</kbd>+<kbd>F</kbd> ile `привет` veya `ağaç` ara:
+
+```sh
+printf 'Hello HELLO hello\nПривет ПРИВЕТ привет\nAğaç AĞAÇ ağaç\n'
+```
+
+## 6. Patch
+
+| Dosya | İçerik |
+|---|---|
+| [`docs/odev/0001-terminal-case-insensitive-search-for-non-ASCII-text.patch`](docs/odev/0001-terminal-case-insensitive-search-for-non-ASCII-text.patch) | Ghostty düzeltmesi (`git format-patch`) |
+
+Başka bir herdr kopyasına uygulamak için:
+
+```sh
+git -C vendor/ghostty am ../../docs/odev/0001-terminal-case-insensitive-search-for-non-ASCII-text.patch
+```
+
+Bu fork'ta `vendor/ghostty` alt modülü düzeltmeyi içeren [yigitbaturalp2-svg/ghostty@`odev/unicode-search`](https://github.com/yigitbaturalp2-svg/ghostty/tree/odev/unicode-search) dalına bağlandı.
+
+## 7. Sınırlar ve sonraki adım
+
+- **Büyük `İ` ↔ küçük `i`:** `İ` UTF-8'de 2 bayt, `i` 1 bayt. Eşleşme uzunluğu korunması gerektiği için bu ikisi henüz eşleşmiyor; `ı` ↔ `I` de dile özgü bir kural olduğundan Unicode'un varsayılan eşlemesinde yok. Çözmek için aramanın, eşleşme uzunluğu aranan metinden farklı olan sonuçları da desteklemesi gerekiyor.
+
+<!-- ÖDEV BÖLÜMÜ: bitiş -->
+
+---
+
 # Herdr
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.

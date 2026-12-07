@@ -1,0 +1,27 @@
+name: Ödev - Unicode arama testleri
+
+# Terminal aramasında Türkçe/Kiril büyük-küçük harf düzeltmesinin testleri.
+# herdrdev/herdr#6368
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  search-tests:
+    name: SlidingWindow testleri (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Arama testleri
+        working-directory: vendor/ghostty
+        run: zig build test-lib-vt -Dtest-filter=SlidingWindow --summary all

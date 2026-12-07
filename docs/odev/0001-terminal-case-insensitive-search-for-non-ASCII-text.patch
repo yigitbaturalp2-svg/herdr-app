@@ -1,0 +1,402 @@
+From 4e6f82299141a6d4f0b8640480014115396970d3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=BCseyin=20Baturalp=20Yi=C4=9Fit?=
+ <230557231+yigitbaturalp2-svg@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:25:25 +0300
+Subject: [PATCH] terminal: case-insensitive search for non-ASCII text
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The terminal search used std.ascii.indexOfIgnoreCase, which only folds
+A-Z. Searching "привет" missed "Привет", and "ağaç" missed "AĞAÇ".
+
+Needles that are pure ASCII keep the existing fast path. Other needles
+are matched one codepoint at a time with Unicode case folding (uucode
+case_folding_full). Two codepoints only match when their UTF-8 forms
+have the same length, so a match is always needle.len bytes long and
+the highlight, overlap and pruning logic is unchanged. Reverse
+searches reverse their bytes, so the decoder reads reversed UTF-8 too.
+
+Fixes herdr issue 6368 (terminal search ignores case only for Latin).
+---
+ src/terminal/search/sliding_window.zig | 330 ++++++++++++++++++++++++-
+ 1 file changed, 326 insertions(+), 4 deletions(-)
+
+diff --git a/src/terminal/search/sliding_window.zig b/src/terminal/search/sliding_window.zig
+index 95b37d7..e0a889e 100644
+--- a/src/terminal/search/sliding_window.zig
++++ b/src/terminal/search/sliding_window.zig
+@@ -1,4 +1,5 @@
+ const std = @import("std");
++const uucode = @import("uucode");
+ const assert = @import("../../quirks.zig").inlineAssert;
+ const Allocator = std.mem.Allocator;
+ const CircBuf = @import("../../datastruct/main.zig").CircBuf;
+@@ -160,6 +161,96 @@ pub const SlidingWindow = struct {
+         self.data_offset = 0;
+     }
+ 
++    /// Find the needle in haystack, ignoring case.
++    ///
++    /// ASCII needles keep the fast ASCII-only search. Other needles are
++    /// compared one codepoint at a time using Unicode case folding, so
++    /// "привет" finds "Привет" and "ağaç" finds "AĞAÇ".
++    ///
++    /// Two codepoints only match when their UTF-8 encodings have the same
++    /// byte length. That keeps every match exactly `needle.len` bytes long,
++    /// which the highlight, overlap and pruning logic in `next` rely on.
++    /// The cost is that a few folds that change length (for example the
++    /// Kelvin sign and "k") still do not match, which was already the case.
++    fn indexOfIgnoreCase(self: *const SlidingWindow, haystack: []const u8) ?usize {
++        const needle = self.needle;
++        if (isAscii(needle)) return std.ascii.indexOfIgnoreCase(haystack, needle);
++        if (needle.len > haystack.len) return null;
++
++        const reversed = self.direction == .reverse;
++        var i: usize = 0;
++        while (i + needle.len <= haystack.len) : (i += 1) {
++            if (matchesIgnoreCase(haystack[i..], needle, reversed)) return i;
++        }
++        return null;
++    }
++
++    fn isAscii(bytes: []const u8) bool {
++        for (bytes) |b| if (b >= 0x80) return false;
++        return true;
++    }
++
++    /// Whether haystack starts with needle, ignoring case.
++    fn matchesIgnoreCase(haystack: []const u8, needle: []const u8, reversed: bool) bool {
++        var i: usize = 0;
++        while (i < needle.len) {
++            if (i >= haystack.len) return false;
++            const n = decodeCodepoint(needle[i..], reversed);
++            const h = decodeCodepoint(haystack[i..], reversed);
++            if (n.len != h.len) return false;
++            if (n.cp != null and h.cp != null) {
++                if (n.cp.? != h.cp.? and foldCodepoint(n.cp.?) != foldCodepoint(h.cp.?)) return false;
++            } else if (!std.mem.eql(u8, needle[i..][0..n.len], haystack[i..][0..h.len])) {
++                return false;
++            }
++            i += n.len;
++        }
++        return true;
++    }
++
++    const Decoded = struct {
++        /// Null if the bytes are not valid UTF-8; then `len` is 1.
++        cp: ?u21,
++        len: usize,
++    };
++
++    /// Decode the codepoint at the start of bytes. A reverse search
++    /// reverses its bytes, so there a codepoint's continuation bytes come
++    /// first and its lead byte last.
++    fn decodeCodepoint(bytes: []const u8, reversed: bool) Decoded {
++        const invalid: Decoded = .{ .cp = null, .len = 1 };
++        if (bytes[0] < 0x80) return .{ .cp = bytes[0], .len = 1 };
++
++        var buf: [4]u8 = undefined;
++        const len: usize = if (!reversed) len: {
++            const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return invalid;
++            if (len > bytes.len) return invalid;
++            @memcpy(buf[0..len], bytes[0..len]);
++            break :len len;
++        } else len: {
++            // Count continuation bytes, then expect the lead byte.
++            var cont: usize = 0;
++            while (cont < bytes.len and cont < 3 and bytes[cont] & 0xC0 == 0x80) cont += 1;
++            if (cont == 0 or cont >= bytes.len) return invalid;
++            const len = std.unicode.utf8ByteSequenceLength(bytes[cont]) catch return invalid;
++            if (len != cont + 1) return invalid;
++            for (0..len) |j| buf[j] = bytes[len - 1 - j];
++            break :len len;
++        };
++
++        const cp = std.unicode.utf8Decode(buf[0..len]) catch return invalid;
++        return .{ .cp = cp, .len = len };
++    }
++
++    /// Simple case fold of one codepoint. Folds that expand into several
++    /// codepoints (such as "ß" to "ss") keep the codepoint as it is.
++    fn foldCodepoint(cp: u21) u21 {
++        if (cp < 0x80) return std.ascii.toLower(@intCast(cp));
++        var buffer: [1]u21 = undefined;
++        const folded = uucode.get(.case_folding_full, cp).with(&buffer, cp);
++        return if (folded.len == 1) folded[0] else cp;
++    }
++
+     /// Search the window for the next occurrence of the needle. As
+     /// the window moves, the window will prune itself while maintaining
+     /// the invariant that the window is always big enough to contain
+@@ -193,7 +284,7 @@ pub const SlidingWindow = struct {
+         };
+ 
+         // Search the first slice for the needle.
+-        if (std.ascii.indexOfIgnoreCase(slices[0], self.needle)) |idx| {
++        if (self.indexOfIgnoreCase(slices[0])) |idx| {
+             return self.highlight(
+                 idx,
+                 self.needle.len,
+@@ -219,9 +310,8 @@ pub const SlidingWindow = struct {
+             @memcpy(self.overlap_buf[prefix.len..overlap_len], suffix);
+ 
+             // Search the overlap
+-            const idx = std.ascii.indexOfIgnoreCase(
++            const idx = self.indexOfIgnoreCase(
+                 self.overlap_buf[0..overlap_len],
+-                self.needle,
+             ) orelse break :overlap;
+ 
+             // We found a match in the overlap buffer. We need to map the
+@@ -233,7 +323,7 @@ pub const SlidingWindow = struct {
+         }
+ 
+         // Search the last slice for the needle.
+-        if (std.ascii.indexOfIgnoreCase(slices[1], self.needle)) |idx| {
++        if (self.indexOfIgnoreCase(slices[1])) |idx| {
+             return self.highlight(
+                 slices[0].len + idx,
+                 self.needle.len,
+@@ -823,6 +913,238 @@ test "SlidingWindow single append case insensitive ASCII" {
+     try testing.expect(w.next() == null);
+ }
+ 
++test "SlidingWindow single append case insensitive Cyrillic" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var w: SlidingWindow = try .init(alloc, .forward, "привет");
++    defer w.deinit();
++
++    var s = try Screen.init(io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 0 });
++    defer s.deinit();
++    try s.testWriteString("Привет Hello привет");
++
++    try testing.expect(s.pages.pages.first == s.pages.pages.last);
++    const node: *PageList.List.Node = s.pages.pages.first.?;
++    _ = try w.append(node);
++
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 0,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 5,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 13,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 18,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    try testing.expect(w.next() == null);
++    try testing.expect(w.next() == null);
++}
++
++test "SlidingWindow single append case insensitive Cyrillic reversed" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var w: SlidingWindow = try .init(alloc, .reverse, "ПРИВЕТ");
++    defer w.deinit();
++
++    var s = try Screen.init(io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 0 });
++    defer s.deinit();
++    try s.testWriteString("Привет Hello привет");
++
++    try testing.expect(s.pages.pages.first == s.pages.pages.last);
++    const node: *PageList.List.Node = s.pages.pages.first.?;
++    _ = try w.append(node);
++
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 13,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 18,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 0,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 5,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    try testing.expect(w.next() == null);
++    try testing.expect(w.next() == null);
++}
++
++test "SlidingWindow single append case insensitive Turkish" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var w: SlidingWindow = try .init(alloc, .forward, "ağaç");
++    defer w.deinit();
++
++    var s = try Screen.init(io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 0 });
++    defer s.deinit();
++    try s.testWriteString("AĞAÇ ağaç Ağaç");
++
++    try testing.expect(s.pages.pages.first == s.pages.pages.last);
++    const node: *PageList.List.Node = s.pages.pages.first.?;
++    _ = try w.append(node);
++
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 0,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 3,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 5,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 8,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 10,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 13,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    try testing.expect(w.next() == null);
++    try testing.expect(w.next() == null);
++}
++
++test "SlidingWindow single append case insensitive Turkish reversed" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var w: SlidingWindow = try .init(alloc, .reverse, "AĞAÇ");
++    defer w.deinit();
++
++    var s = try Screen.init(io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 0 });
++    defer s.deinit();
++    try s.testWriteString("AĞAÇ ağaç Ağaç");
++
++    try testing.expect(s.pages.pages.first == s.pages.pages.last);
++    const node: *PageList.List.Node = s.pages.pages.first.?;
++    _ = try w.append(node);
++
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 10,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 13,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 5,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 8,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 0,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 3,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    try testing.expect(w.next() == null);
++    try testing.expect(w.next() == null);
++}
++
++test "SlidingWindow non-ASCII needle does not match other letters" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const io = testing.io;
++
++    var w: SlidingWindow = try .init(alloc, .forward, "ğ");
++    defer w.deinit();
++
++    var s = try Screen.init(io, alloc, .{ .cols = 80, .rows = 24, .max_scrollback_bytes = 0 });
++    defer s.deinit();
++    try s.testWriteString("gGğ");
++
++    try testing.expect(s.pages.pages.first == s.pages.pages.last);
++    const node: *PageList.List.Node = s.pages.pages.first.?;
++    _ = try w.append(node);
++
++    {
++        const h = w.next().?;
++        const sel = h.untracked();
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 2,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.start).?);
++        try testing.expectEqual(point.Point{ .active = .{
++            .x = 2,
++            .y = 0,
++        } }, s.pages.pointFromPin(.active, sel.end).?);
++    }
++    try testing.expect(w.next() == null);
++    try testing.expect(w.next() == null);
++}
++
+ test "SlidingWindow single append single char" {
+     const testing = std.testing;
+     const alloc = testing.allocator;
+-- 
+2.54.0 (Apple Git-157)
+
